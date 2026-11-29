@@ -1,5 +1,7 @@
 # quack
 
+Quackspace is also my test bench for building software with my agents: OpenLoop rooms write the code, review it and open the PRs, and I steer and merge. A tool by agents, for agents.
+
 A navigation layer over a local directory of files (notes, docs, code, configs, assets) that lets you waddle at supersonic speeds. LLMs find exactly what they need without scanning everything.
 
 PyPI package: `quackspace` · command: `quack`
