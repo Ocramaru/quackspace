@@ -70,6 +70,7 @@ quack init --no-gitignore   # scaffold without writing quack-managed .gitignore 
 quack init --no-diagrams    # scaffold with diagram generation turned off in config
 quack init --dry-run        # show what init would write without changing files
 quack reindex               # rebuild everything (catalog, map, diagrams)
+quack reindex --verbose     # also list each unwritable path it skipped
 quack search "terms"        # auto-hybrid: keyword + FTS + semantic + graph (top 5)
 quack search "terms" --limit 30      # ask for more than the default 5 results
 quack search "terms" --with-folders  # also match folders (hidden by default)
