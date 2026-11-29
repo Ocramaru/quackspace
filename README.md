@@ -74,6 +74,7 @@ quack search "terms"        # auto-hybrid: keyword + FTS + semantic + graph (top
 quack search "terms" --limit 30      # ask for more than the default 5 results
 quack search "terms" --with-folders  # also match folders (hidden by default)
 quack search "terms" --fts  # force BM25 full-text ranking
+quack search "terms" --include-ignored  # also show hits under ignored or opaque dirs (alias --all)
 quack sql "SELECT ..."      # query the catalog directly
 quack graph path a b        # shortest link path between two files
 quack describe PATH -d "..." -t tag,tag   # record a description for any file
@@ -112,9 +113,12 @@ pass flags like `--diagrams`, `--catalog --map`, or `--all`.
 `reindex` walks the whole root, but skips three kinds of noise so the catalog
 stays about your actual work:
 
-- **`.quackignore`** (root) — one pattern per line, matched against each
-  file/dir name **and** its root-relative path (globs via fnmatch, e.g.
-  `*.lock`). Use it for build outputs and scratch dirs.
+- **`.gitignore` and `.quackignore`** (root) — one pattern per line, matched
+  against each file/dir name **and** its root-relative path (globs via fnmatch,
+  e.g. `*.lock`). `.quackignore` is read last, so it can refine the
+  `.gitignore` rules. Use it for build outputs and scratch dirs. `quack search`
+  applies the same rules at query time, so a path ignored after it was indexed
+  is hidden before the next reindex; `--include-ignored` shows it.
 - **Dependency trees** — `node_modules`, `site-packages`, `.venv`, `.tox`, … are
   recorded as folders (so an agent knows they exist) but never descended into.
   Caches (`__pycache__`, `.mypy_cache`, …) and `.git`/`.quack` are hidden
