@@ -91,6 +91,8 @@ quack clean --catalog --map # remove only catalog + map
 quack setup                 # choose an AI assistant
 quack mcp install           # register the MCP server with Claude Code / Kiro
 quack where                 # show workspace, state, package, and command paths
+quack update                # check PyPI for a newer release and offer to install it
+quack update --yes          # install a newer release without asking
 ```
 
 Root resolution order: `--root` → walk up for `.quack/` → `$QUACK_ROOT` → `$OBSIDIAN_VAULT`. If none resolves to a directory containing `.quack/`, the command tells you to run `quack init` or pass `--root`.
