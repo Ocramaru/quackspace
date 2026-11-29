@@ -58,12 +58,13 @@ def space_info(explicit_root: str | None = None) -> dict | None:
     finally:
         con.close()
 
-    missing = len(pending_work(str(root)).missing_embeddings) if enabled else 0
+    pending = pending_work(str(root)) if enabled else None
     return {
         "root": str(root),
         "files": files,
         "embedded": embedded,
-        "missing_embeddings": missing,
+        "missing_embeddings": len(pending.missing_embeddings) if pending else 0,
+        "stale_embeddings": len(pending.stale_embeddings) if pending else 0,
         "folders": folders,
         "total_size": int(size),
         "top_types": [

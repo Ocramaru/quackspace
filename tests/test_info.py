@@ -108,8 +108,9 @@ def test_info_embedded_counts_distinct_files(tmp_path, capsys):
     info = json.loads(capsys.readouterr().out)
 
     assert info["embedded"] == 2
-    assert info["missing_embeddings"] == before["missing_embeddings"] - 2
-    assert info["embedded"] + info["missing_embeddings"] == total
+    assert info["stale_embeddings"] == 1
+    assert info["missing_embeddings"] == before["missing_embeddings"] - 3
+    assert info["embedded"] + info["missing_embeddings"] + info["stale_embeddings"] == total
 
 
 def test_info_broken_embeddings_query_raises(tmp_path):
