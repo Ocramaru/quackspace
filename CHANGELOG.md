@@ -4,3 +4,4 @@
 
 - `quack status` and `quack info` count stale embeddings apart from missing ones, and `quack status` lists up to 10 paths per group (MAR-179).
 - `quack update --yes` installs a newer release without the prompt, and the pip fallback runs through the current interpreter (MAR-180).
+- `quack embed` names its scan and planning phases before the progress bar, counts the bar in queued items, prints one line when embeddings are up to date, and rebuilds a missing HNSW index on an up-to-date run (MAR-175).
