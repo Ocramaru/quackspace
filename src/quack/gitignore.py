@@ -9,19 +9,31 @@ refreshes) a clearly delimited block in:
   root).
 
 It never touches the user's own lines.  A `gitignore: false` entry in
-`.quack/config.yaml` opts the workspace out entirely.
+`.quack/config.yaml` opts the workspace out entirely: the whole phase is
+skipped with no filesystem work, `.quack/.gitignore` included.
 
-It also writes `.quack/.gitignore` containing `*` so the whole state
-directory self-ignores, regardless of root configuration.
+Otherwise it also writes `.quack/.gitignore` containing `*` so the whole
+state directory self-ignores, regardless of root configuration.
+
+This is a single whole-space phase: reindex resolves the opt-out once with
+:func:`gitignore_enabled` and calls :func:`ensure_gitignore` exactly once,
+independently of the per-folder writes. Per-folder code must not call into
+this module.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
-from fnmatch import fnmatch
 from pathlib import Path
 from typing import Callable
+
+import yaml
+
+from .core import DEFAULT_IGNORED_DIRS, IgnoreRuleset, load_ignores
+
+logger = logging.getLogger(__name__)
 
 BLOCK_HEADER = "# ignore quackspace files"
 BLOCK_FOOTER = "# end ignore quackspace files"
@@ -51,8 +63,6 @@ class GitignoreSummary:
 
     def format(self, root: Path) -> str:
         if self.opted_out:
-            if self.self_ignore in self.updated:
-                return "gitignore: skipped repo files (gitignore: false); wrote .quack/.gitignore"
             return "gitignore: skipped (gitignore: false)"
         if self.protected_count:
             suffix = f"; scanned {self.scanned_dirs:,} folder(s)"
@@ -83,12 +93,11 @@ def _find_git_root(path: Path) -> Path | None:
 
 def _find_descendant_git_roots(
     path: Path,
-    patterns: "IgnoreRuleset | None" = None,
+    patterns: IgnoreRuleset | None = None,
     progress: Callable[[int, int, str], None] | None = None,
     with_stats: bool = False,
-) -> "list[Path] | tuple[list[Path], int, int]":
+) -> list[Path] | tuple[list[Path], int, int]:
     """Git repos whose .git sits beneath *path* (not at *path* itself)."""
-    from .core import DEFAULT_IGNORED_DIRS, IgnoreRuleset
     result: list[Path] = []
     scanned = 0
     skipped = 0
@@ -218,24 +227,33 @@ def _would_apply_block(gitignore_path: Path, patterns: list[str]) -> bool:
     return _content_with_block(content, patterns) != content
 
 
-def _gitignore_opt_out(quack_root: Path) -> bool:
+def gitignore_enabled(quack_root: Path) -> bool:
+    """Resolve the `gitignore:` config key to a boolean (default: enabled)."""
     config_path = quack_root / ".quack" / "config.yaml"
     if not config_path.exists():
-        return False
+        return True
     try:
-        import yaml
-
         data = yaml.safe_load(config_path.read_text()) or {}
         if isinstance(data, dict):
-            return not data.get("gitignore", True)
-    except Exception:
-        pass
-    return False
+            return bool(data.get("gitignore", True))
+    except (yaml.YAMLError, OSError) as error:
+        logger.warning("Could not read gitignore setting from %s: %s", config_path, error)
+    return True
+
+
+def _load_ignores(quack_root: Path) -> IgnoreRuleset:
+    """The space's ignore rules, or the built-ins when its ignore files cannot be read."""
+    try:
+        return load_ignores(quack_root)
+    except OSError:
+        return IgnoreRuleset.build(DEFAULT_IGNORED_DIRS, [])
 
 
 def ensure_gitignore(
     quack_root: Path,
     progress: Callable[[int, int, str], None] | None = None,
+    *,
+    enabled: bool | None = None,
 ) -> GitignoreSummary:
     """Idempotently manage the quack block in all relevant git .gitignore files.
 
@@ -244,13 +262,22 @@ def ensure_gitignore(
     - every nested git repo beneath the quack root.
 
     Also ensures `.quack/.gitignore` exists with `*` so the state dir is
-    self-ignoring. No-ops when opted out via config.
+    self-ignoring. *enabled* is the already-resolved opt-out (resolved from
+    config when ``None``); when false this returns before any filesystem work.
     """
     summary = GitignoreSummary()
+    if enabled is None:
+        enabled = gitignore_enabled(quack_root)
+    if not enabled:
+        summary.opted_out = True
+        if progress is not None:
+            progress(1, 1, "Skipped gitignore management")
+        return summary
+
     if progress is not None:
         progress(0, 1, "Preparing gitignore rules")
 
-    # Always keep the state dir self-ignoring.
+    # Keep the state dir self-ignoring.
     quack_dir = quack_root / ".quack"
     quack_dir.mkdir(exist_ok=True)
     self_ignore = quack_dir / ".gitignore"
@@ -258,12 +285,6 @@ def ensure_gitignore(
     if not self_ignore.exists() or self_ignore.read_text().strip() != "*":
         self_ignore.write_text("*\n")
         summary.updated.append(self_ignore)
-
-    if _gitignore_opt_out(quack_root):
-        summary.opted_out = True
-        if progress is not None:
-            progress(1, 1, "Skipped gitignore management")
-        return summary
 
     # Ancestor repo: quack root lives inside a git repo.
     git_root = _find_git_root(quack_root)
@@ -274,17 +295,10 @@ def ensure_gitignore(
             summary.updated.append(path)
 
     # Nested repos: git repos that live beneath the quack root.
-    try:
-        from .core import IgnoreRuleset, load_ignores
-
-        patterns = load_ignores(quack_root)
-    except Exception:
-        from .core import DEFAULT_IGNORED_DIRS, IgnoreRuleset
-        patterns = IgnoreRuleset.build(DEFAULT_IGNORED_DIRS, [])
     if progress is not None:
         progress(0, -1, "Waddling through files: 0")
     nested_roots, scanned, skipped = _find_descendant_git_roots(
-        quack_root, patterns=patterns, progress=progress, with_stats=True
+        quack_root, patterns=_load_ignores(quack_root), progress=progress, with_stats=True
     )
     summary.scanned_dirs = scanned
     summary.skipped_dirs = skipped
@@ -301,14 +315,14 @@ def ensure_gitignore(
 def preview_gitignore(quack_root: Path) -> GitignoreSummary:
     """Return the gitignore summary that would be produced, without writing."""
     summary = GitignoreSummary()
+    if not gitignore_enabled(quack_root):
+        summary.opted_out = True
+        return summary
+
     self_ignore = quack_root / ".quack" / ".gitignore"
     summary.self_ignore = self_ignore
     if not self_ignore.exists() or self_ignore.read_text().strip() != "*":
         summary.updated.append(self_ignore)
-
-    if _gitignore_opt_out(quack_root):
-        summary.opted_out = True
-        return summary
 
     git_root = _find_git_root(quack_root)
     if git_root is not None:
@@ -317,16 +331,9 @@ def preview_gitignore(quack_root: Path) -> GitignoreSummary:
         if _would_apply_block(path, _build_block(quack_root, git_root)):
             summary.updated.append(path)
 
-    try:
-        from .core import IgnoreRuleset, load_ignores
-
-        patterns = load_ignores(quack_root)
-    except Exception:
-        from .core import DEFAULT_IGNORED_DIRS, IgnoreRuleset
-        patterns = IgnoreRuleset.build(DEFAULT_IGNORED_DIRS, [])
     if quack_root.exists():
         nested_roots, scanned, skipped = _find_descendant_git_roots(
-            quack_root, patterns=patterns, with_stats=True
+            quack_root, patterns=_load_ignores(quack_root), with_stats=True
         )
     else:
         nested_roots, scanned, skipped = [], 0, 0
@@ -345,7 +352,8 @@ def remove_gitignore(quack_root: Path, dry_run: bool = False) -> bool:
     and every nested git repo beneath the quack root, leaving user lines intact.
     Returns True if at least one block was removed."""
     git_root = _find_git_root(quack_root)
-    candidates = ([git_root] if git_root else []) + list(_find_descendant_git_roots(quack_root))
+    nested_roots = _find_descendant_git_roots(quack_root, patterns=_load_ignores(quack_root))
+    candidates = ([git_root] if git_root else []) + list(nested_roots)
     removed = False
 
     for root in candidates:

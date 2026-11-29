@@ -128,6 +128,7 @@ def test_reindex_is_noop_second_time_with_dataset(tmp_path):
     for i in range(5):
         (imgs / f"i{i}.png").write_bytes(b"\x89PNG\x00")
     (root / "projects" / "n.md").write_text("# n\n\nbody\n")
-    reindex(str(root))
+    first = reindex(str(root))
     summary = reindex(str(root))
     assert summary["catalog"] == "skipped"
+    assert summary["datasets"] == first["datasets"] == {"projects/imgs": "5 .png files"}

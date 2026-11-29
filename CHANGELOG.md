@@ -6,3 +6,4 @@
 - `quack update --yes` installs a newer release without the prompt, and the pip fallback runs through the current interpreter (MAR-180).
 - `quack embed` names its scan and planning phases before the progress bar, counts the bar in queued items, prints one line when embeddings are up to date, and rebuilds a missing HNSW index on an up-to-date run (MAR-175).
 - The managed `.gitignore` block skips rules the user's own lines already cover, ends with an end marker, and never takes in a user line next to it (MAR-163, MAR-370).
+- `quack reindex` runs the `.gitignore` phase once per run, off the write path, and skips it entirely when `gitignore: false` (MAR-144).

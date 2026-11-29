@@ -572,6 +572,7 @@ def scan_signature(
     dataset_policy: DatasetPolicy | None = None,
     progress: "Callable[[int, int, str], None] | None" = None,
     opaque_dirs: "frozenset[str] | None" = None,
+    datasets_out: "dict[str, str] | None" = None,
 ) -> tuple[dict[str, str], set[str], int]:
     """Stat-only change signature — no file reads, no parsing.
 
@@ -583,7 +584,8 @@ def scan_signature(
     seen. Used for a cheap reindex no-op check before paying for a full
     :func:`walk`. Applies the same *dataset_policy* skip as :func:`walk`, so the
     signature reflects exactly the files the catalog holds (else a dataset folder
-    would make every reindex look dirty)."""
+    would make every reindex look dirty). *datasets_out* collects the skipped
+    dataset folders as :func:`walk` does."""
     patterns = ignores if ignores is not None else load_ignores(root)
     policy = dataset_policy or DatasetPolicy()
     total = count_indexable(root, patterns, policy, progress=progress, opaque_dirs=opaque_dirs) if progress is not None else 0
@@ -616,7 +618,10 @@ def scan_signature(
                 kept.append((rel, full))
                 if ext_counts is not None:
                     ext_counts[Path(fn).suffix.lower().lstrip(".")] += 1
-        if _dataset_reason(len(kept), ext_counts, policy):
+        if reason := _dataset_reason(len(kept), ext_counts, policy):
+            if datasets_out is not None:
+                rel = base.relative_to(root).as_posix()
+                datasets_out["" if rel == "." else rel] = reason
             continue
         for rel, full in kept:
             seen += 1
