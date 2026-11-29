@@ -86,6 +86,8 @@ entire graph to find a few neighbours. Read cost scales with *relevance*.
 - After any structural change run `quack reindex` (also refreshes diagrams).
 - `quack status` is a read-only check: it lists files that need a reindex (new,
   modified, deleted) and files that need re-embedding (no vector, or a stale one),
-  up to 10 paths per group. `quack sync` applies the fixes.
+  up to 10 paths per group, and how many paths each ignore rule skipped at the
+  last reindex. `quack sync` applies the fixes.
 - `quack doctor` reports broken wikilinks (the only hard fault), plus missing or
-  stale descriptions.
+  stale descriptions, and warns when a stage of the last `quack search` took
+  over 2 s. `quack search --verbose` prints every stage's time.

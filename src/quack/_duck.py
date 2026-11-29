@@ -742,9 +742,12 @@ def _paddling_frame(
     done: int | None = None,
     total: int | None = None,
     width: int = 80,
+    elapsed_seconds: float | None = None,
 ) -> str:
     spinner = _PADDLE_SPINNER[frame % len(_PADDLE_SPINNER)]
     tail = _TAILS[(frame // 2) % len(_TAILS)]
+    if elapsed_seconds is not None:
+        message = f"{message} ({elapsed_seconds:.1f}s)"
     label = _progress_label(done, total)
     prefix_plain_width = len("<(o )___~ ") + len(spinner) + 1
     if label:
@@ -769,6 +772,7 @@ class PaddlingProgress:
     def __post_init__(self) -> None:
         self.done: int | None = None
         self.total: int | None = None
+        self._stage_started = time.monotonic()  # when the current message was set
         self._live = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
@@ -814,8 +818,9 @@ class PaddlingProgress:
                 self.done = done
             if total is not None:
                 self.total = total
-            if message is not None:
+            if message is not None and message != self.message:
                 self.message = message
+                self._stage_started = time.monotonic()
 
     def _animate(self) -> None:
         assert self._live is not None
@@ -833,6 +838,7 @@ class PaddlingProgress:
                     done=self.done,
                     total=self.total,
                     width=width,
+                    elapsed_seconds=time.monotonic() - self._stage_started,
                 )
             if frame != last_frame or width != last_width:
                 self._live.update(self._render_markup(frame))

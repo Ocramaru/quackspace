@@ -46,13 +46,38 @@ def test_status_is_current_when_embeddings_are_not_configured(tmp_path, capsys):
     config["embed"]["command"] = ""
     config_path.write_text(yaml.safe_dump(config, sort_keys=False))
     (root / "note.md").write_text("hello\n")
+    (root / ".env.local").write_text("ignored\n")
     reindex(str(root))
 
     pending = pending_work(str(root))
     assert pending.missing_embeddings == set()
 
     assert main(["status", "--root", str(root)]) == 0
-    assert capsys.readouterr().out.strip() == "✓ up to date"
+    out = capsys.readouterr().out
+    assert "✓ up to date" in out
+    assert "skipped by rule:" in out
+    assert ".env*: 1" in out
+
+
+def test_status_collects_skips_in_its_existing_scan(tmp_path, monkeypatch):
+    root = scaffold_root(str(tmp_path / "space"))
+    (root / "note.md").write_text("hello\n")
+    ignored = root / ".runs"
+    ignored.mkdir()
+    (ignored / "artifact.log").write_text("ignored\n")
+    reindex(str(root))
+    real_walk = os.walk
+    calls = []
+
+    def tracked_walk(path):
+        calls.append(path)
+        return real_walk(path)
+
+    monkeypatch.setattr("quack.core.os.walk", tracked_walk)
+    pending = pending_work(str(root))
+
+    assert calls == [root]
+    assert pending.skipped_by_rule[".runs"] == 1
 
 
 def _embedded_space(tmp_path, names, stale=()):

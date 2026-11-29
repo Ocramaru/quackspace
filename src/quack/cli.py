@@ -36,7 +36,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__
+from . import __version__, timings
 from .catalog import DB_NAME
 from .config import Config
 from .embed import EMBED_PROVIDER_CHOICES
@@ -394,6 +394,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument(
         "--no-local", action="store_true",
         help="disable current-directory locality boost (search the full workspace equally)",
+    )
+    p_search.add_argument(
+        "--verbose", "-v", action="store_true",
+        help="print per-stage timings to stderr after the results",
     )
 
     p_graph = sub.add_parser("graph", help="graph queries over the link structure")
@@ -940,6 +944,11 @@ def _print_pending_examples(label: str, paths: set[str], limit: int = 10) -> Non
         print(f"    … and {len(paths) - limit:,} more")
 
 
+def _print_skipped(skipped_by_rule: dict[str, int]) -> None:
+    print(f"  skipped by rule:    {sum(skipped_by_rule.values()):,}")
+    for rule, count in skipped_by_rule.items(): print(f"    {rule}: {count:,}")
+
+
 def _run_status(args) -> int:
     from .sync import pending_work
 
@@ -949,6 +958,7 @@ def _run_status(args) -> int:
         return 0
     if pending.nothing_to_do:
         print("✓ up to date")
+        _print_skipped(pending.skipped_by_rule)
         return 0
     print("Space is out of date:")
     print(f"  new:                {len(pending.new):,}")
@@ -956,6 +966,7 @@ def _run_status(args) -> int:
     print(f"  deleted:            {len(pending.deleted):,}")
     print(f"  missing embeddings: {len(pending.missing_embeddings):,}")
     print(f"  stale embeddings:   {len(pending.stale_embeddings):,}")
+    _print_skipped(pending.skipped_by_rule)
     _print_pending_examples("new", pending.new)
     _print_pending_examples("modified", pending.modified)
     _print_pending_examples("deleted", pending.deleted)
@@ -994,6 +1005,7 @@ def _run_info(args) -> int:
     print(f"  missing embeddings: {info['missing_embeddings']:,}")
     print(f"  stale embeddings:   {info['stale_embeddings']:,}")
     print(f"  folders:            {info['folders']:,}")
+    _print_skipped(info["skipped_by_rule"])
     print(f"  total size:         {_human_size(info['total_size'])}")
     types = ", ".join(f"{t['type']} ({t['files']:,})" for t in info["top_types"])
     print(f"  top file types:     {types or '-'}")
@@ -1359,10 +1371,16 @@ def _dispatch(argv: list[str] | None) -> int:
         if args.fts:
             from . import catalog
 
+            stage_timings: dict[str, float] = {}
+            clock = timings.Clock(stage_timings)
             with paddling("Searching full text") as progress:
-                progress.update(0, 1, "Searching full text")
+                progress.update(0, 1, clock.start("Searching full text"))
                 rows = catalog.fts_search(terms, explicit_root=args.root, limit=args.limit)
+                clock.close()
                 progress.update(1, 1, "Search complete")
+            timings.save(root_path, terms, stage_timings)
+            if args.verbose:
+                print("# stage timings:\n" + timings.format_stages(stage_timings), file=sys.stderr)
             if not rows:
                 print("No matches.")
                 return 1
@@ -1410,6 +1428,7 @@ def _dispatch(argv: list[str] | None) -> int:
 
         from .search import format_folder_hits, route, search_folders
 
+        stage_timings: dict[str, float] = {}
         with paddling("Searching") as progress:
             # Fetch one extra hit so we can tell the user whether more exist
             # without paging through them; only `limit` are ever shown.
@@ -1421,6 +1440,7 @@ def _dispatch(argv: list[str] | None) -> int:
                 cwd_rel=cwd_rel,
                 progress=progress.update,
                 include_ignored=args.include_ignored,
+                stage_timings=stage_timings,
             )
             # Folders are noise in a file search, so they stay hidden unless the
             # caller asks for them with --with-folders.
@@ -1434,6 +1454,9 @@ def _dispatch(argv: list[str] | None) -> int:
                     progress=progress.update,
                     include_ignored=args.include_ignored,
                 )
+        timings.save(root_path, terms, stage_timings)
+        if args.verbose:
+            print("# stage timings:\n" + timings.format_stages(stage_timings), file=sys.stderr)
         has_more = len(hits) > args.limit
         hits = hits[: args.limit]
         if cwd_rel:

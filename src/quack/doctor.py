@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from . import timings
+from .catalog import DB_NAME
 from .core import Space
 
 
@@ -22,6 +24,10 @@ class Report:
     stale: list[str]  # described, but the file changed since (informational)
     broken_links: list[tuple[str, str]]  # (source file, dangling wikilink target)
     folders_missing_description: list[str] = field(default_factory=list)
+    n_folders: int = 0
+    catalog_bytes: int = 0  # size of .quack/quack.duckdb, 0 when not built
+    last_query: str = ""  # query of the last recorded CLI search
+    slow_stages: list[tuple[str, float]] = field(default_factory=list)  # (stage, seconds) over 2 s, informational
 
     @property
     def ok(self) -> bool:
@@ -51,12 +57,22 @@ def diagnose(explicit_root: str | None = None) -> Report:
         i.rel for i in infos.values() if not i.is_root and not i.description
     )
 
+    last = timings.load(space.root)
+    try:
+        catalog_bytes = (space.root / ".quack" / DB_NAME).stat().st_size
+    except OSError:
+        catalog_bytes = 0
+
     return Report(
         n_files=len(space.entries),
         missing_description=missing,
         stale=stale,
         broken_links=sorted(broken),
         folders_missing_description=folders_missing,
+        n_folders=len(space.folders),
+        catalog_bytes=catalog_bytes,
+        last_query=last[0] if last else "",
+        slow_stages=timings.slow(last[1]) if last else [],
     )
 
 
@@ -92,6 +108,12 @@ def format_report(r: Report) -> str:
         lines += [f"    {p}/" for p in r.folders_missing_description[:10]]
         if n > 10:
             lines.append(f"    … and {n - 10} more")
+    if r.slow_stages:
+        lines.append(
+            f"⚠ last search ({r.last_query!r}) had stage(s) over {timings.SLOW_STAGE_SECONDS:g}s "
+            f"on {r.n_files:,} files, {r.n_folders:,} folders, catalog {r.catalog_bytes / 1e9:.1f} GB:"
+        )
+        lines += [f"    {stage}: {seconds:.1f}s" for stage, seconds in r.slow_stages]
     if not lines:
         return f"✓ {r.n_files} files indexed; descriptions present, links resolve."
     return "\n".join(lines)

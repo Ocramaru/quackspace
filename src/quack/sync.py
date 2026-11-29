@@ -24,6 +24,7 @@ class PendingWork:
     deleted: set[str] = field(default_factory=set)
     missing_embeddings: set[str] = field(default_factory=set)
     stale_embeddings: set[str] = field(default_factory=set)
+    skipped_by_rule: dict[str, int] = field(default_factory=dict)  # persisted by the last build
 
     @property
     def index_count(self) -> int:
@@ -109,6 +110,7 @@ def pending_work(explicit_root: str | None = None) -> PendingWork:
                     "SELECT rel, file_modified FROM files"
                 ).fetchall()
             }
+            skipped = catalog.skip_counts(catalog.metadata(con, catalog.SKIPPED_KEY))
             embedded: set[str] = set()
             with_vector: set[str] = set()
             candidate_rows: list = []
@@ -157,4 +159,5 @@ def pending_work(explicit_root: str | None = None) -> PendingWork:
         deleted=deleted,
         missing_embeddings=missing_embeddings,
         stale_embeddings=stale_embeddings,
+        skipped_by_rule=skipped,
     )

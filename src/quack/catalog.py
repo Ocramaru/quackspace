@@ -24,6 +24,7 @@ stay `GROUP BY` queries the YAML caches.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections import defaultdict
@@ -47,6 +48,8 @@ from .core import Space, find_root
 
 DB_NAME = "quack.duckdb"
 SCHEMA_VERSION = 5
+FTS_BODY_CHAR_LIMIT = 64_000
+SKIPPED_KEY = "skipped_by_rule"  # metadata key of the walk's per-rule skip counts
 # vector `e` is fresh for row `f` under the embed command bound to `?`
 FRESH_VECTOR = "e.source_hash = sha256(? || chr(0) || f.embed_source_hash)"
 
@@ -364,7 +367,7 @@ def build(
     con = duckdb.connect(str(tmp_path))
     try:
         _create_schema(con)
-        _write_metadata(con, store_body=store_body)
+        _write_metadata(con, store_body=store_body, skipped_by_rule=space.skipped_by_rule)
         # One transaction for all inserts: DuckDB auto-commits per statement, so
         # row-by-row executemany without this commits N times and is ~8x slower.
         con.execute("BEGIN TRANSACTION")
@@ -519,6 +522,7 @@ def update_light(
             if not i.is_root
         ]
         _insert_rows(con, "folders", folder_rows)
+        _write_skipped(con, space.skipped_by_rule)
         con.execute("COMMIT")
 
         n_files = con.execute("SELECT count(*) FROM files").fetchone()[0]
@@ -595,8 +599,13 @@ def _populate_fts_shadow(con: duckdb.DuckDBPyConnection) -> None:
         "(name VARCHAR, rel VARCHAR, description VARCHAR, body VARCHAR)"
     )
     con.execute("DELETE FROM _fts_shadow")
+    excluded_extensions = sorted(DEFAULT_NONEMBEDDABLE_EXTENSIONS)
+    placeholders = ", ".join("?" for _ in excluded_extensions)
     con.execute(
-        "INSERT INTO _fts_shadow SELECT name, rel, description, body FROM files"
+        "INSERT INTO _fts_shadow SELECT name, rel, description, "
+        f"CASE WHEN is_binary OR ext IN ({placeholders}) THEN '' ELSE left(body, ?) END "
+        "FROM files",
+        [*excluded_extensions, FTS_BODY_CHAR_LIMIT],
     )
 
 
@@ -609,9 +618,15 @@ def _build_fts(con: duckdb.DuckDBPyConnection) -> None:
     )
 
 
-def _write_metadata(con: duckdb.DuckDBPyConnection, *, store_body: bool = True) -> None:
+def _write_metadata(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    store_body: bool = True,
+    skipped_by_rule: dict[str, int] | None = None,
+) -> None:
     con.execute("INSERT INTO metadata VALUES ('schema_version', ?)", [str(SCHEMA_VERSION)])
     con.execute("INSERT INTO metadata VALUES ('store_body', ?)", ["true" if store_body else "false"])
+    _write_skipped(con, skipped_by_rule or {})
     con.execute(
         "INSERT INTO metadata VALUES ('built_at', ?)",
         [datetime.now().isoformat(timespec="seconds")],
@@ -622,6 +637,25 @@ def _write_metadata(con: duckdb.DuckDBPyConnection, *, store_body: bool = True) 
     con.execute(
         "INSERT INTO metadata VALUES ('built_at_ns', ?)", [str(time.time_ns())]
     )
+
+
+def _write_skipped(con: duckdb.DuckDBPyConnection, counts: dict[str, int]) -> None:
+    """Persist the walk's per-rule skip counts, the one source status and info read."""
+    con.execute(
+        f"INSERT OR REPLACE INTO metadata VALUES ('{SKIPPED_KEY}', ?)",
+        [json.dumps(counts, sort_keys=True)],
+    )
+
+
+def metadata(con: duckdb.DuckDBPyConnection, *keys: str) -> dict[str, str]:
+    """Catalog metadata values for *keys* in one query; a missing key is left out."""
+    placeholders = ", ".join("?" for _ in keys)
+    return dict(con.execute(f"SELECT key, value FROM metadata WHERE key IN ({placeholders})", list(keys)).fetchall())
+
+
+def skip_counts(values: dict[str, str]) -> dict[str, int]:
+    """Per-rule skip counts decoded from :func:`metadata`; empty for a catalog built before them."""
+    return json.loads(values.get(SKIPPED_KEY) or "{}")
 
 
 def _validate_schema(con: duckdb.DuckDBPyConnection, path: Path) -> None:
@@ -1064,21 +1098,59 @@ def neighbours(
     return neighbours_path(resolve_db(explicit_root), names, hops)
 
 
+# BM25 parameters; the same defaults the fts extension's match_bm25 uses.
+_BM25_K = 1.2
+_BM25_B = 0.75
+
+# Candidate-first BM25 over the fts extension's own index tables. Calling
+# `match_bm25(rel, q)` per row re-runs the macro's whole scoring CTE once for
+# every row of _fts_shadow (O(rows x postings)). This computes the same scores
+# once: stem the query terms, look them up
+# in `dict`, pull only their postings from `terms`, score those docids, keep the
+# top `limit`, and only then join back to _fts_shadow for name/description.
+_FTS_SQL = f"""
+WITH tokens AS (
+    SELECT DISTINCT stem(unnest(fts_main__fts_shadow.tokenize(?)), 'porter') AS t
+),
+qterms AS (
+    SELECT d.termid, d.df FROM fts_main__fts_shadow.dict d JOIN tokens ON d.term = tokens.t
+),
+term_tf AS (
+    SELECT t.docid, t.termid, count(*) AS tf
+    FROM fts_main__fts_shadow.terms t
+    WHERE t.termid IN (SELECT termid FROM qterms)
+    GROUP BY t.docid, t.termid
+),
+stats AS (SELECT num_docs, avgdl FROM fts_main__fts_shadow.stats),
+scores AS (
+    SELECT tt.docid,
+           sum(
+               log(((stats.num_docs - q.df) + 0.5) / (q.df + 0.5) + 1)
+               * (tt.tf * ({_BM25_K} + 1))
+               / (tt.tf + {_BM25_K} * ((1 - {_BM25_B}) + {_BM25_B} * (docs.len / stats.avgdl)))
+           ) AS score
+    FROM term_tf tt
+    JOIN qterms q ON q.termid = tt.termid
+    JOIN fts_main__fts_shadow.docs docs ON docs.docid = tt.docid
+    CROSS JOIN stats
+    GROUP BY tt.docid
+),
+top AS (
+    SELECT docs.name AS rel, scores.score
+    FROM scores JOIN fts_main__fts_shadow.docs docs ON docs.docid = scores.docid
+    ORDER BY scores.score DESC, docs.name
+    LIMIT ?
+)
+SELECT top.rel, s.name, s.description, top.score
+FROM top JOIN _fts_shadow s ON s.rel = top.rel
+ORDER BY top.score DESC, top.rel
+"""
+
+
 def _fts_query(
     con: duckdb.DuckDBPyConnection, terms: str, limit: int
 ) -> list[tuple[str, str, str, float]]:
-    return con.execute(
-        """
-        SELECT rel, name, description, score FROM (
-            SELECT rel, name, description,
-                   fts_main__fts_shadow.match_bm25(rel, ?) AS score
-            FROM _fts_shadow
-        ) WHERE score IS NOT NULL
-        ORDER BY score DESC
-        LIMIT ?
-        """,
-        [terms, limit],
-    ).fetchall()
+    return con.execute(_FTS_SQL, [terms, limit]).fetchall()
 
 
 def fts_search_path(
