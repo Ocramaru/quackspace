@@ -44,8 +44,89 @@ def test_recognize_exact_beats_glob_beats_extension():
     assert "lockfile" in tags
 
 
-def test_recognize_unknown_file_returns_none():
-    assert recognize.recognize_file("weird/thing.xyzzy") is None
+@pytest.mark.parametrize(
+    "path",
+    ["weird/thing.xyzzy", "notes.parquet.txt", "data/file.db"],
+)
+def test_recognize_unknown_file_returns_none(path):
+    assert recognize.recognize_file(path) is None
+
+
+@pytest.mark.parametrize(
+    "extension",
+    [".parquet", ".parq", ".arrow", ".feather", ".jsonl", ".ndjson", ".tsv", ".ipc"],
+)
+def test_recognize_duckdb_data_file(extension):
+    _description, tags = recognize.recognize_file(f"data/example{extension}")
+    assert "data" in tags
+    assert "duckdb" in tags
+
+
+def test_reindex_never_opens_data_files(tmp_path, monkeypatch):
+    root = scaffold_root(str(tmp_path / "space"))
+    data = root / "data"
+    data.mkdir()
+    names = ["a.parquet", "b.parq", "c.arrow", "d.feather", "e.ipc",
+             "f.jsonl", "g.ndjson", "h.tsv", "i.csv"]
+    for name in names:
+        (data / name).write_bytes(b"a,b\n1,2\n")
+    (data / "note.md").write_text("# note\n")
+
+    real_open = Path.open
+    opened: list[str] = []
+
+    def spy(self, *args, **kwargs):
+        opened.append(self.name)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy)
+    reindex(str(root))
+    monkeypatch.undo()
+
+    assert "note.md" in opened
+    assert not set(names) & set(opened)
+    _, rows = catalog.query(
+        "SELECT rel, body, is_binary, tags_csv FROM files WHERE rel LIKE 'data/%' AND ext <> 'md'",
+        explicit_root=str(root),
+    )
+    assert len(rows) == len(names)
+    for _rel, body, is_binary, tags in rows:
+        assert not body
+        assert not is_binary
+        assert "data" in tags.split(",")
+
+
+def test_data_files_get_name_only_recognition_when_unreadable(tmp_path):
+    root = scaffold_root(str(tmp_path / "space"))
+    data = root / "data"
+    data.mkdir()
+    locked = [data / "x.parquet", data / "y.jsonl", data / "z.csv"]
+    for path in locked:
+        path.write_text("secret")
+        path.chmod(0)
+    try:
+        reindex(str(root))
+        _, rows = catalog.query(
+            "SELECT rel, description FROM files WHERE rel LIKE 'data/%' ORDER BY rel",
+            explicit_root=str(root),
+        )
+    finally:
+        for path in locked:
+            path.chmod(0o644)
+    assert [rel for rel, _ in rows] == ["data/x.parquet", "data/y.jsonl", "data/z.csv"]
+    assert all(desc for _, desc in rows)
+
+
+def test_data_file_has_no_full_text_entry_or_body_embedding(tmp_path):
+    from quack.catalog import file_embed_text
+
+    root = scaffold_root(str(tmp_path / "space"))
+    (root / "rows.jsonl").write_text('{"uniqueneedle": 1}\n')
+    space = Space.load(str(root))
+    entry = next(e for e in space.entries if e.rel == "rows.jsonl")
+
+    assert entry.body == ""
+    assert "body:" not in file_embed_text(entry)
 
 
 def test_recognize_folder_known_and_unknown():

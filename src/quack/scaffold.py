@@ -4,13 +4,14 @@ forgotten, the one habit the whole system depends on."""
 from __future__ import annotations
 
 import datetime as _dt
+import textwrap
 from pathlib import Path
 from typing import Callable
 
 import frontmatter
 import yaml
 
-from .core import MARKER_DIR, find_root
+from .core import DEFAULT_IGNORED_DIRS, DEFAULT_IGNORED_FILES, DEFAULT_OPAQUE_DIRS, MARKER_DIR, find_root
 from .gitignore import GitignoreSummary
 
 TEMPLATE_KEYS = ("description", "tags", "created", "updated")
@@ -92,8 +93,17 @@ quack graph path A B           # shortest link path
 - Full conventions and details: `quack --help`, `quack mcp print`, and the project README.
 """
 
-ROOT_QUACKIGNORE = """# Gitignore-style rules, one per line. Quack evaluates them in order and the
-# last matching rule wins.
+def _listing(label: str, names: set[str]) -> str:
+    """A template comment naming every entry of *names*, wrapped under *label*."""
+    return textwrap.fill(
+        f"{label} — {', '.join(sorted(names))}", width=80,
+        initial_indent="#   ", subsequent_indent="#" + " " * 22, break_on_hyphens=False,
+    )
+
+
+ROOT_QUACKIGNORE = f"""# Gitignore-style rules, one per line. Quack evaluates them in order and the
+# last matching rule wins. The root .gitignore is read first, so rules here
+# refine it; a .gitignore in a subfolder applies beneath that folder.
 #
 # Pattern types:
 #   name          — match this basename anywhere in the tree    (e.g. dist)
@@ -103,12 +113,10 @@ ROOT_QUACKIGNORE = """# Gitignore-style rules, one per line. Quack evaluates the
 #   !pattern      — exception: re-include something previously excluded
 #
 # Handled automatically (no need to list):
-#   hidden entirely  — .quack, .trash, and caches
-#                      (__pycache__, .mypy_cache, .pytest_cache, .ruff_cache, .cache)
-#   mentioned, not descended — vendored/dependency trees (site-packages,
-#                      node_modules, .venv, venv, .tox, .eggs, bower_components)
-#                      and VCS/tool metadata (.git, .obsidian, .idea): the folder
-#                      is acknowledged but its files are not indexed
+{_listing("hidden entirely", DEFAULT_IGNORED_DIRS)}
+{_listing("files never indexed", DEFAULT_IGNORED_FILES)}
+{_listing("mentioned, not descended", DEFAULT_OPAQUE_DIRS)}
+#                      (the folder is acknowledged but its files are not indexed)
 #   indexed, not embedded — large regenerated trees like Unity's Library, Temp,
 #                      Logs, MemoryCaptures, UserSettings: their files stay
 #                      searchable by name/FTS but get no semantic vectors
@@ -119,8 +127,6 @@ ROOT_QUACKIGNORE = """# Gitignore-style rules, one per line. Quack evaluates the
 #                      `dataset`, but its files are not indexed (see config.yaml).
 #
 # Build outputs are project-specific; ignore the ones you have (edit to taste):
-dist
-build
 target
 .next
 *.lock

@@ -42,10 +42,7 @@ def space_info(explicit_root: str | None = None) -> dict | None:
             "FROM files GROUP BY extension ORDER BY file_count DESC, extension LIMIT ?",
             [TOP_TYPES],
         ).fetchall()
-        row = con.execute(
-            "SELECT value FROM metadata WHERE key = 'built_at'"
-        ).fetchone()
-        last_indexed = row[0] if row else None
+        values = catalog.metadata(con, "built_at", catalog.SKIPPED_KEY)
         config = Config.load(str(root))
         embed = config.embed
         enabled = embed.configured and not embed.skip
@@ -58,19 +55,21 @@ def space_info(explicit_root: str | None = None) -> dict | None:
     finally:
         con.close()
 
-    missing = len(pending_work(str(root)).missing_embeddings) if enabled else 0
+    pending = pending_work(str(root)) if enabled else None
     return {
         "root": str(root),
         "files": files,
         "embedded": embedded,
-        "missing_embeddings": missing,
+        "missing_embeddings": len(pending.missing_embeddings) if pending else 0,
+        "stale_embeddings": len(pending.stale_embeddings) if pending else 0,
         "folders": folders,
         "total_size": int(size),
         "top_types": [
             {"type": extension, "files": file_count} for extension, file_count in types
         ],
-        "last_indexed": last_indexed,
+        "last_indexed": values.get("built_at"),
         "last_embedded": last_embedded,
+        "skipped_by_rule": catalog.skip_counts(values),
         "embedding": {
             "enabled": enabled,
             "provider": embed.provider or None,

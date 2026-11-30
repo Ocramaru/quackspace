@@ -23,6 +23,8 @@ class PendingWork:
     modified: set[str] = field(default_factory=set)
     deleted: set[str] = field(default_factory=set)
     missing_embeddings: set[str] = field(default_factory=set)
+    stale_embeddings: set[str] = field(default_factory=set)
+    skipped_by_rule: dict[str, int] = field(default_factory=dict)  # persisted by the last build
 
     @property
     def index_count(self) -> int:
@@ -31,7 +33,11 @@ class PendingWork:
     @property
     def nothing_to_do(self) -> bool:
         return self.catalog_exists and not (
-            self.new or self.modified or self.deleted or self.missing_embeddings
+            self.new
+            or self.modified
+            or self.deleted
+            or self.missing_embeddings
+            or self.stale_embeddings
         )
 
 
@@ -42,11 +48,7 @@ def fresh_embedded(con, command: str) -> set[str]:
     embedding) and vectors for files no longer indexed don't count. A catalog
     with no ``embeddings`` table has none; any other query error propagates.
     """
-    has_table = con.execute(
-        "SELECT count(*) FROM duckdb_tables() "
-        "WHERE schema_name = 'main' AND table_name = 'embeddings'"
-    ).fetchone()[0]
-    if not has_table:
+    if not _has_embeddings(con):
         return set()
     return {
         rel
@@ -56,6 +58,20 @@ def fresh_embedded(con, command: str) -> set[str]:
             [command],
         ).fetchall()
     }
+
+
+def vectored(con) -> set[str]:
+    """Files with any stored vector, fresh or stale."""
+    if not _has_embeddings(con):
+        return set()
+    return {rel for (rel,) in con.execute("SELECT DISTINCT rel FROM embeddings").fetchall()}
+
+
+def _has_embeddings(con) -> bool:
+    return bool(con.execute(
+        "SELECT count(*) FROM duckdb_tables() "
+        "WHERE schema_name = 'main' AND table_name = 'embeddings'"
+    ).fetchone()[0])
 
 
 def pending_work(explicit_root: str | None = None) -> PendingWork:
@@ -94,10 +110,13 @@ def pending_work(explicit_root: str | None = None) -> PendingWork:
                     "SELECT rel, file_modified FROM files"
                 ).fetchall()
             }
+            skipped = catalog.skip_counts(catalog.metadata(con, catalog.SKIPPED_KEY))
             embedded: set[str] = set()
+            with_vector: set[str] = set()
             candidate_rows: list = []
             if embeddings_enabled:
                 embedded = fresh_embedded(con, config.embed.command)
+                with_vector = vectored(con)
                 candidate_rows = con.execute(
                     "SELECT rel, ext, description, tags_csv, is_binary FROM files"
                 ).fetchall()
@@ -113,13 +132,14 @@ def pending_work(explicit_root: str | None = None) -> PendingWork:
     modified = {rel for rel in current & indexed if files[rel] != stored[rel]}
 
     missing_embeddings: set[str] = set()
+    stale_embeddings: set[str] = set()
     if embeddings_enabled:
         embed = config.embed
         ne_extensions = DEFAULT_NONEMBEDDABLE_EXTENSIONS | frozenset(embed.nonembeddable_extensions)
         ne_tags = DEFAULT_NONEMBEDDABLE_TAGS | frozenset(embed.nonembeddable_tags)
         ne_dirs = DEFAULT_NONEMBEDDABLE_DIRS | frozenset(embed.nonembeddable_dirs)
         for rel, ext, description, tags_csv, is_binary in candidate_rows:
-            # Only files still on disk and not already embedded can be "missing".
+            # Only files still on disk and without a fresh vector need embedding.
             if rel not in current or rel in embedded:
                 continue
             entry = SimpleNamespace(
@@ -130,7 +150,7 @@ def pending_work(explicit_root: str | None = None) -> PendingWork:
                 is_binary=bool(is_binary),
             )
             if catalog.embeddable(entry, ne_extensions, ne_tags, ne_dirs):
-                missing_embeddings.add(rel)
+                (stale_embeddings if rel in with_vector else missing_embeddings).add(rel)
 
     return PendingWork(
         catalog_exists=True,
@@ -138,4 +158,6 @@ def pending_work(explicit_root: str | None = None) -> PendingWork:
         modified=modified,
         deleted=deleted,
         missing_embeddings=missing_embeddings,
+        stale_embeddings=stale_embeddings,
+        skipped_by_rule=skipped,
     )

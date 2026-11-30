@@ -29,21 +29,34 @@ MARKER_DIR = ".quack"
 # noise. Users extend this with a `.quackignore` file at the root.
 DEFAULT_IGNORED_DIRS = {
     ".quack", ".trash",
+    ".venv", "venv", "node_modules", ".runs", "dist", "build",
     "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache",
     ".ipynb_checkpoints",
 }
+DEFAULT_IGNORED_FILES = {
+    "*.pt", "*.safetensors", "*.tfevents.*", ".env*", "*.bcmap",
+    # Database files and their write-ahead/shared-memory sidecars.
+    "*.duckdb", "*.ddb", "*.sqlite", "*.sqlite3", "*.db",
+    "*.duckdb.wal", "*.duckdb-wal", "*.duckdb-shm",
+    "*.ddb.wal", "*.ddb-wal", "*.ddb-shm",
+    "*.sqlite-wal", "*.sqlite-shm", "*.sqlite3-wal", "*.sqlite3-shm",
+    "*.db-wal", "*.db-shm",
+}
+
+# Data files are recognized by name and never opened: no body, no schema probe.
+DATA_FILE_EXTENSIONS = frozenset({
+    "csv", "tsv", "jsonl", "ndjson", "parquet", "parq", "arrow", "feather", "ipc",
+})
 
 # Opaque dirs: acknowledged in the meta layer (so an agent knows the folder
 # exists) but never descended into — their files are not indexed. Two kinds
 # live here: heavy vendored/dependency/virtualenv trees, and VCS/tool metadata
 # dirs (.git, .obsidian, .idea) that are worth knowing about but whose internals
-# are not the user's content. Only names that are essentially never hand-authored
-# content belong here; ambiguous build outputs (build/dist/target) are left to
-# `.quackignore` so quack never silently skips a user's own folder. A
-# `.quackignore` match still wins and hides a dir entirely.
+# are not the user's content. A `.quackignore` match still wins and hides a dir
+# entirely.
 DEFAULT_OPAQUE_DIRS = {
-    "site-packages", "node_modules", "bower_components",
-    ".venv", "venv", "virtualenv", ".tox", ".eggs",
+    "site-packages", "bower_components",
+    "virtualenv", ".tox", ".eggs",
     ".git", ".obsidian", ".idea",
 }
 
@@ -78,14 +91,18 @@ def _filter_dir(
     base: Path,
     filenames: list[str],
     root: Path,
-    patterns: set[str],
+    patterns: IgnoreRuleset,
     policy: DatasetPolicy,
+    skipped: Counter[str] | None = None,
 ) -> tuple[list[str], str]:
     kept: list[str] = []
     ext_counts: "Counter[str] | None" = Counter() if policy.per_ext else None
     for fn in filenames:
         rel = (base / fn).relative_to(root).as_posix()
-        if not _keep_file(fn, rel, patterns):
+        if fn in GENERATED_FILES:
+            continue
+        if rule := patterns.ignored_by(fn, rel):
+            _count_skip(skipped, rule)
             continue
         kept.append(fn)
         if ext_counts is not None:
@@ -110,6 +127,7 @@ GENERATED_FILES = {
 TEXT_BODY_MAX_BYTES = 1_000_000
 
 IGNORE_FILE = ".quackignore"
+GIT_IGNORE_FILE = ".gitignore"
 
 
 class IgnoreRuleset:
@@ -130,16 +148,17 @@ class IgnoreRuleset:
     checked before user rules so negation cannot override them.
     """
 
-    __slots__ = ("_builtins", "_rules")
+    __slots__ = ("_builtin_globs", "_builtins", "_rules")
 
     def __init__(
         self,
         builtins: "set[str]",
-        rules: "list[tuple[str, bool, bool, bool]]",
+        rules: "list[tuple[str, bool, bool, bool, str]]",
     ) -> None:
-        # builtins: names checked as-is (no glob, no negation, not overridable)
+        # builtins: no negation, not overridable; plain names match a path component
         self._builtins = builtins
-        # rules: (pattern, negation, anchored, path_like)
+        self._builtin_globs = sorted(pattern for pattern in builtins if any(char in pattern for char in "*?["))
+        # rules: (pattern, negation, anchored, path_like, base)
         self._rules = rules
 
     # ------------------------------------------------------------------
@@ -147,9 +166,9 @@ class IgnoreRuleset:
     # ------------------------------------------------------------------
 
     @classmethod
-    def build(cls, builtins: "set[str]", lines: "list[str]") -> "IgnoreRuleset":
+    def build(cls, builtins: "set[str]", lines: "list[str]", base: str = "") -> "IgnoreRuleset":
         """Parse .quackignore lines into an ordered ruleset."""
-        rules: list[tuple[str, bool, bool, bool]] = []
+        rules: list[tuple[str, bool, bool, bool, str]] = []
         for raw in lines:
             line = raw.strip()
             if not line or line.startswith("#"):
@@ -164,8 +183,12 @@ class IgnoreRuleset:
             if not line:
                 continue
             path_like = "/" in line
-            rules.append((line, negation, anchored, path_like))
+            rules.append((line, negation, anchored, path_like, base))
         return cls(builtins, rules)
+
+    def extend(self, lines: list[str], base: str) -> IgnoreRuleset:
+        """Return this ruleset with additional rules scoped beneath *base*."""
+        return IgnoreRuleset(self._builtins, [*self._rules, *self.build(set(), lines, base)._rules])
 
     # ------------------------------------------------------------------
     # Matching
@@ -173,39 +196,66 @@ class IgnoreRuleset:
 
     def is_ignored(self, name: str, rel: str) -> bool:
         """True if this file/directory should be skipped by the walker."""
-        if name in self._builtins:
-            return True
+        return self.ignored_by(name, rel) is not None
 
-        result = False
-        for pat, negation, anchored, path_like in self._rules:
+    def ignored_by(self, name: str, rel: str) -> str | None:
+        """The matching ignore rule, or ``None`` when the path is included."""
+        if name in self._builtins:
+            return name
+        for pattern in self._builtin_globs:
+            if fnmatch(name, pattern) or fnmatch(rel, pattern):
+                return pattern
+
+        result: str | None = None
+        for pat, negation, anchored, path_like, base in self._rules:
+            if base and not rel.startswith(base + "/"): continue
+            scoped_rel = rel[len(base) + 1:] if base else rel
             if anchored:
                 # /pattern: rel must equal pat or start with pat/
-                hit = rel == pat or rel.startswith(pat + "/") or fnmatch(rel, pat)
+                hit = scoped_rel == pat or scoped_rel.startswith(pat + "/") or fnmatch(scoped_rel, pat)
             elif path_like:
                 # contains /: match against the full relative path
-                hit = rel == pat or fnmatch(rel, pat)
+                hit = scoped_rel == pat or fnmatch(scoped_rel, pat)
             else:
                 # plain name or glob: match basename anywhere (and full path)
-                hit = name == pat or fnmatch(name, pat) or fnmatch(rel, pat)
+                hit = name == pat or fnmatch(name, pat) or fnmatch(scoped_rel, pat)
 
             if hit:
-                result = not negation  # negation flips: True→False (re-include)
+                result = None if negation else pat
 
         return result
 
 
 def load_ignores(root: Path) -> IgnoreRuleset:
-    """Built-in ignores plus ordered rules from the root's ``.quackignore``.
+    """Built-in ignores plus rules from root ``.gitignore`` and ``.quackignore``.
 
     Supports the full gitignore pattern vocabulary: plain names, path patterns,
     root-anchored ``/pattern``, globs, and negation ``!pattern`` for exceptions.
-    Built-in noise dirs (caches, hidden quack dirs) cannot be negated.
+    Project-specific ``.quackignore`` rules are applied last, so they can refine
+    the repository defaults. Built-in noise dirs cannot be negated.
     """
     lines: list[str] = []
-    f = root / IGNORE_FILE
-    if f.exists():
-        lines = f.read_text().splitlines()
-    return IgnoreRuleset.build(DEFAULT_IGNORED_DIRS, lines)
+    for name in (GIT_IGNORE_FILE, IGNORE_FILE):
+        path = root / name
+        if path.exists():
+            lines.extend(path.read_text().splitlines())
+    return IgnoreRuleset.build(DEFAULT_IGNORED_DIRS | DEFAULT_IGNORED_FILES, lines)
+
+
+def _level_ignores(
+    base: Path, root: Path, filenames: list[str], inherited: IgnoreRuleset,
+) -> IgnoreRuleset:
+    """Add a nested folder's .gitignore rules, scoped to the folder it sits in."""
+    if base == root or GIT_IGNORE_FILE not in filenames: return inherited
+    try:
+        lines = (base / GIT_IGNORE_FILE).read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return inherited
+    return inherited.extend(lines, base.relative_to(root).as_posix())
+
+
+def _count_skip(counts: Counter[str] | None, rule: str) -> None:
+    if counts is not None and rule not in {".quack", ".trash"}: counts[rule] += 1
 
 # [[wikilink]] or [[wikilink|alias]] or [[note#heading]]. We keep only the
 # note target (strip alias and heading).
@@ -410,7 +460,10 @@ def parse_frontmatter(text: str) -> "frontmatter.Post":
 
 def load_entry(path: Path, root: Path, body_max_bytes: int = TEXT_BODY_MAX_BYTES) -> Entry:
     """Load one file. Markdown is parsed for frontmatter; any other file is read
-    as text. Non-UTF-8 and binary files degrade gracefully."""
+    as text. Non-UTF-8 and binary files degrade gracefully. Data files
+    (:data:`DATA_FILE_EXTENSIONS`) are never opened."""
+    if path.suffix.lower().lstrip(".") in DATA_FILE_EXTENSIONS:
+        return Entry(path=path, root=root, body="")
     body, is_binary = _read_text(path, body_max_bytes)
     if not is_binary and path.suffix.lower() == ".md":
         post = parse_frontmatter(body)
@@ -424,6 +477,7 @@ def _level(
     root: Path,
     patterns: IgnoreRuleset,
     opaque_dirs: "frozenset[str] | None" = None,
+    skipped: Counter[str] | None = None,
 ):
     """One os.walk level → (folders_to_record, dirs_to_descend). Shared by
     :func:`walk` and :func:`count_indexable` so pruning can't diverge: ignored
@@ -434,7 +488,8 @@ def _level(
     descend: list[str] = []
     for d in sorted(dirnames):
         rel = (base / d).relative_to(root).as_posix()
-        if patterns.is_ignored(d, rel):
+        if rule := patterns.ignored_by(d, rel):
+            _count_skip(skipped, rule)
             continue
         record.append(base / d)
         if d not in opaque_dirs:
@@ -486,6 +541,7 @@ def walk(
     body_max_bytes: int = TEXT_BODY_MAX_BYTES,
     opaque_dirs: "frozenset[str] | None" = None,
     opaque_out: "set[str] | None" = None,
+    skipped_out: Counter[str] | None = None,
 ) -> tuple[list[Entry], list[Path]]:
     """One filesystem pass → (entries, folders).
 
@@ -500,14 +556,18 @@ def walk(
     (see :class:`DatasetPolicy`) *recorded but not indexed*: it stays in
     ``folders`` so the meta layer knows it exists, but its files are skipped (not
     loaded, not returned in ``entries``). If *datasets_out* is given, each such
-    folder's rel maps to a short reason string for the meta layer to describe."""
+    folder's rel maps to a short reason string for the meta layer to describe.
+    *skipped_out* counts each ignored file or folder by the rule that matched it."""
     patterns = ignores if ignores is not None else load_ignores(root)
     policy = dataset_policy or DatasetPolicy()
     file_paths: list[Path] = []
     folders: list[Path] = []
+    rulesets = {root: patterns}
     for dirpath, dirnames, filenames in os.walk(root):
         base = Path(dirpath)
-        record, descend = _level(base, dirnames, root, patterns, opaque_dirs)
+        level_patterns = _level_ignores(base, root, filenames, rulesets.pop(base, patterns))
+        record, descend = _level(base, dirnames, root, level_patterns, opaque_dirs, skipped_out)
+        for dirname in descend: rulesets[base / dirname] = level_patterns
         folders.extend(record)
         if opaque_out is not None:
             # Recorded but not descended ⇒ opaque (its name was pruned from the
@@ -518,7 +578,7 @@ def walk(
                 if p.name not in descend_set:
                     opaque_out.add(p.relative_to(root).as_posix())
         dirnames[:] = descend
-        kept, reason = _filter_dir(base, filenames, root, patterns, policy)
+        kept, reason = _filter_dir(base, filenames, root, level_patterns, policy, skipped_out)
         if reason:
             if datasets_out is not None:
                 rel = base.relative_to(root).as_posix()
@@ -546,11 +606,14 @@ def count_indexable(
     n = 0
     if progress is not None:
         progress(0, None, "Waddling through files: 0")
+    rulesets = {root: patterns}
     for dirpath, dirnames, filenames in os.walk(root):
         base = Path(dirpath)
-        _record, descend = _level(base, dirnames, root, patterns, opaque_dirs)
+        level_patterns = _level_ignores(base, root, filenames, rulesets.pop(base, patterns))
+        _record, descend = _level(base, dirnames, root, level_patterns, opaque_dirs)
+        for dirname in descend: rulesets[base / dirname] = level_patterns
         dirnames[:] = descend
-        kept, reason = _filter_dir(base, filenames, root, patterns, policy)
+        kept, reason = _filter_dir(base, filenames, root, level_patterns, policy)
         if reason:
             continue
         n += len(kept)
@@ -572,6 +635,7 @@ def scan_signature(
     dataset_policy: DatasetPolicy | None = None,
     progress: "Callable[[int, int, str], None] | None" = None,
     opaque_dirs: "frozenset[str] | None" = None,
+    datasets_out: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], set[str], int]:
     """Stat-only change signature — no file reads, no parsing.
 
@@ -583,7 +647,8 @@ def scan_signature(
     seen. Used for a cheap reindex no-op check before paying for a full
     :func:`walk`. Applies the same *dataset_policy* skip as :func:`walk`, so the
     signature reflects exactly the files the catalog holds (else a dataset folder
-    would make every reindex look dirty)."""
+    would make every reindex look dirty). *datasets_out* collects the skipped
+    dataset folders as :func:`walk` does."""
     patterns = ignores if ignores is not None else load_ignores(root)
     policy = dataset_policy or DatasetPolicy()
     total = count_indexable(root, patterns, policy, progress=progress, opaque_dirs=opaque_dirs) if progress is not None else 0
@@ -593,9 +658,12 @@ def scan_signature(
     files: dict[str, str] = {}
     folders: set[str] = set()
     newest_marker_ns = 0
+    rulesets = {root: patterns}
     for dirpath, dirnames, filenames in os.walk(root):
         base = Path(dirpath)
-        record, descend = _level(base, dirnames, root, patterns, opaque_dirs)
+        level_patterns = _level_ignores(base, root, filenames, rulesets.pop(base, patterns))
+        record, descend = _level(base, dirnames, root, level_patterns, opaque_dirs)
+        for dirname in descend: rulesets[base / dirname] = level_patterns
         for d in record:
             folders.add(d.relative_to(root).as_posix())
         dirnames[:] = descend
@@ -612,11 +680,14 @@ def scan_signature(
                     newest_marker_ns = ns
                 continue
             rel = full.relative_to(root).as_posix()
-            if _keep_file(fn, rel, patterns):
+            if _keep_file(fn, rel, level_patterns):
                 kept.append((rel, full))
                 if ext_counts is not None:
                     ext_counts[Path(fn).suffix.lower().lstrip(".")] += 1
-        if _dataset_reason(len(kept), ext_counts, policy):
+        if reason := _dataset_reason(len(kept), ext_counts, policy):
+            if datasets_out is not None:
+                rel = base.relative_to(root).as_posix()
+                datasets_out["" if rel == "." else rel] = reason
             continue
         for rel, full in kept:
             seen += 1
@@ -654,6 +725,7 @@ class Space:
     # rels of folders recorded but not descended into (opaque: vendored deps,
     # VCS/tool metadata). Their files are not indexed; the folder is still listed.
     opaque: set[str] = field(default_factory=set)
+    skipped_by_rule: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -689,9 +761,11 @@ class Space:
             progress(0, 1, "Loading file contents")
         datasets: dict[str, str] = {}
         opaque: set[str] = set()
+        skipped: Counter[str] = Counter()
         entries, folders = walk(
             root, on_file=on_file, dataset_policy=policy, datasets_out=datasets,
             body_max_bytes=body_max_bytes, opaque_dirs=opaque_dirs, opaque_out=opaque,
+            skipped_out=skipped,
         )
         if progress is not None:
             progress(0, 1, "Applying metadata")
@@ -699,7 +773,8 @@ class Space:
         if progress is not None:
             progress(1, 1, "Applied metadata")
         return cls(
-            root=root, entries=entries, folders=folders, datasets=datasets, opaque=opaque
+            root=root, entries=entries, folders=folders, datasets=datasets, opaque=opaque,
+            skipped_by_rule=dict(sorted(skipped.items())),
         )
 
     @cached_property

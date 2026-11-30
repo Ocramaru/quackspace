@@ -23,9 +23,30 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable
 
-from . import catalog
-from .core import Space, find_root
+from . import catalog, timings
+from .config import Config
+from .core import DEFAULT_OPAQUE_DIRS, Space, find_root, load_ignores
 from .catalog import DB_NAME
+
+
+def _ignored_predicate(explicit_root: str | None) -> Callable[[str, bool], bool]:
+    """``hidden(rel, is_dir)`` built from the indexer's own ignore rules and
+    opaque dir names. A path is hidden if it, or any parent directory, is
+    ignored or opaque, so rows indexed before a dir became ignored vanish too."""
+    root = find_root(explicit_root)
+    rules = load_ignores(root)
+    opaque = DEFAULT_OPAQUE_DIRS | set(Config.load(str(root)).index.opaque_dirs)
+
+    def hidden(rel: str, is_dir: bool = False) -> bool:
+        parts = rel.split("/")
+        for i, part in enumerate(parts):
+            if rules.is_ignored(part, "/".join(parts[: i + 1])):
+                return True
+            if (i < len(parts) - 1 or is_dir) and part in opaque:
+                return True
+        return False
+
+    return hidden
 
 
 def _in_hidden_dir(rel: str) -> bool:
@@ -168,6 +189,8 @@ def search(
     expand: bool = True,
     cwd_rel: str | None = None,
     progress: Callable[[int, int, str], None] | None = None,
+    include_ignored: bool = False,
+    stage_timings: dict[str, float] | None = None,
 ) -> list[Hit]:
     """Auto-hybrid search: fuse every available tier, then expand on the graph.
 
@@ -188,6 +211,7 @@ def search(
 
     total_steps = 6
     step = 0
+    clock = timings.Clock(stage_timings)
 
     def report(message: str) -> None:
         nonlocal step
@@ -195,12 +219,14 @@ def search(
             progress(step, total_steps, message)
         step += 1
 
+    report(clock.start("Opening catalog"))
+    hidden = None if include_ignored else _ignored_predicate(explicit_root)
+    hidden_penalty = 1.0
     local_boost = 1.0
     rrf_k = 60
     weight_name, weight_tag, weight_description = 10, 6, 4
     try:
-        from .config import Config as _Config
-        _defs = _Config.load(explicit_root).defaults
+        _defs = Config.load(explicit_root).defaults
         hidden_penalty = _defs.hidden_dir_penalty
         local_boost = _defs.local_dir_boost
         rrf_k = _defs.rrf_k
@@ -210,7 +236,6 @@ def search(
     except Exception:
         pass
 
-    report("Opening catalog")
     db = find_root(explicit_root) / ".quack" / DB_NAME
     cur = None
     fallback_rows: list[tuple] | None = None
@@ -236,14 +261,14 @@ def search(
                     tiers_by_name[name].append(tier)
 
         # Tier 1: structural (short fields only; body is FTS's job).
-        report("Searching structure")
+        report(clock.start("Searching structure"))
         structural = _structural_candidates(cur, fallback_rows, terms, weight_name, weight_tag, weight_description)
         add_tier("structural", [name for _s, name, _r in structural])
         for _s, name, reasons in structural:
             reasons_by_name[name] = reasons
 
         # Tier 2: FTS — on the shared connection (cur is None only pre-reindex).
-        report("Searching full text")
+        report(clock.start("Searching full text"))
         if cur is not None:
             try:
                 fts = catalog.fts_on(cur, query, limit=max(limit * 2, 20))
@@ -252,7 +277,7 @@ def search(
                 pass
 
         # Tier 3: semantic via vss (skip silently if not configured/built).
-        report("Searching embeddings")
+        report(clock.start("Searching embeddings"))
         try:
             from . import embed
             sem = embed.semantic_search(query, explicit_root, limit=max(limit * 2, 20))
@@ -264,7 +289,7 @@ def search(
         # direct hit, so expanding lower-ranked hits is wasted). Relatedness is
         # wikilink neighbours + shared tags (the latter works for code repos
         # with no [[wikilinks]]).
-        report("Expanding related files")
+        report(clock.start("Expanding related files"))
         related: dict[str, str] = {}
         if expand and fused and cur is not None:
             seeds = [n for n, _s in sorted(fused.items(), key=lambda kv: -kv[1])[:limit]]
@@ -282,7 +307,7 @@ def search(
                 pass
 
         # Fetch full metadata only for the bounded result set (not every file).
-        report("Loading result metadata")
+        report(clock.start("Loading result metadata"))
         result_names = list(fused) + list(related)
         if cur is not None:
             doc_rows = catalog.docs_for_names_on(cur, result_names)
@@ -297,7 +322,7 @@ def search(
         hits: dict[str, Hit] = {}
         for name, score in fused.items():
             doc = doc_by_name.get(name)
-            if doc is not None:
+            if doc is not None and not (hidden and hidden(doc.rel)):
                 if hidden_penalty < 1.0 and _in_hidden_dir(doc.rel):
                     score *= hidden_penalty
                 if cwd_rel and local_boost != 1.0 and _in_local_dir(doc.rel, cwd_rel):
@@ -310,12 +335,13 @@ def search(
                 )
         for name, via in related.items():
             doc = doc_by_name.get(name)
-            if doc is not None and name not in hits:
+            if doc is not None and name not in hits and not (hidden and hidden(doc.rel)):
                 hits[name] = Hit(entry=doc, score=0.0, reasons=[], via=[via])
     finally:
         if cur is not None:
             cur.close()  # close the per-call cursor, never the shared connection
 
+    clock.close()
     if progress is not None:
         progress(total_steps, total_steps, "Search complete")
     ranked = sorted(hits.values(), key=lambda h: (-h.score, h.entry.rel))
@@ -328,6 +354,7 @@ def search_folders(
     limit: int = 10,
     cwd_rel: str | None = None,
     progress: Callable[[int, int, str], None] | None = None,
+    include_ignored: bool = False,
 ) -> list[FolderHit]:
     """Folder-level search, kept distinct from file hits. Prefers the folder
     embedding space; falls back to a structural scan over the ``folders`` table
@@ -338,6 +365,7 @@ def search_folders(
     if progress is not None:
         progress(0, 3, "Opening folder catalog")
     db = find_root(explicit_root) / ".quack" / DB_NAME
+    hidden = None if include_ignored else _ignored_predicate(explicit_root)
 
     # Folder descriptions, for enriching semantic hits and for the fallback.
     try:
@@ -373,6 +401,9 @@ def search_folders(
             )
     except Exception:
         pass
+    if hidden:
+        for folder in [f for f in hits if hidden(f, True)]:
+            del hits[folder]
 
     # Tier 2: structural fallback over folder path + description.
     if progress is not None:
@@ -393,6 +424,9 @@ def search_folders(
                 score=float(score),
                 via="structural",
             )
+    if hidden:
+        for folder in [f for f in hits if hidden(f, True)]:
+            del hits[folder]
 
     if progress is not None:
         progress(3, 3, "Folder search complete")

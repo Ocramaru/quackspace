@@ -21,6 +21,7 @@ def _space(tmp_path, embed_command: str = ""):
     (root / "a.md").write_text("alpha\n")
     (root / "b.md").write_text("beta\n")
     (root / "c.txt").write_text("gamma\n")
+    (root / "model.pt").write_text("ignored\n")
     (root / "sub").mkdir()
     (root / "sub" / "d.md").write_text("delta\n")
     reindex(str(root))
@@ -62,6 +63,7 @@ def test_info_json_counts(tmp_path, capsys):
     assert types["txt"] == 1
     assert info["last_indexed"]
     assert info["last_embedded"] is None
+    assert info["skipped_by_rule"] == {"*.pt": 1}
     assert info["embedding"]["enabled"] is False
 
 
@@ -108,8 +110,9 @@ def test_info_embedded_counts_distinct_files(tmp_path, capsys):
     info = json.loads(capsys.readouterr().out)
 
     assert info["embedded"] == 2
-    assert info["missing_embeddings"] == before["missing_embeddings"] - 2
-    assert info["embedded"] + info["missing_embeddings"] == total
+    assert info["stale_embeddings"] == 1
+    assert info["missing_embeddings"] == before["missing_embeddings"] - 3
+    assert info["embedded"] + info["missing_embeddings"] + info["stale_embeddings"] == total
 
 
 def test_info_broken_embeddings_query_raises(tmp_path):
@@ -131,7 +134,19 @@ def test_info_text_output(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "files indexed:      4" in out
     assert "missing embeddings: 0" in out
+    assert "skipped by rule:" in out
     assert "last embedded:      never" in out
+
+
+def test_info_without_embeddings_reads_persisted_skip_counts(tmp_path, capsys, monkeypatch):
+    root = _space(tmp_path)
+    monkeypatch.setattr(
+        "quack.info.pending_work",
+        lambda _root: (_ for _ in ()).throw(AssertionError("info scanned the workspace")),
+    )
+
+    assert main(["info", "--root", str(root), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["skipped_by_rule"] == {"*.pt": 1}
 
 
 def test_info_writes_nothing(tmp_path, capsys):

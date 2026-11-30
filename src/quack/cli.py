@@ -36,7 +36,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__
+from . import __version__, timings
 from .catalog import DB_NAME
 from .config import Config
 from .embed import EMBED_PROVIDER_CHOICES
@@ -74,6 +74,23 @@ from . import kiro as kiro_mod
 
 def _add_root_arg(p: argparse.ArgumentParser) -> None:
     p.add_argument("--root", default=None, help="quack root (default: walk up for .quack/)")
+
+
+def _add_verbose_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--verbose", "-v", action="store_true",
+        help="list every skipped unwritable path",
+    )
+
+
+def _print_unwritable(skipped: list[tuple[Path, str]], verbose: bool) -> None:
+    if not skipped:
+        return
+    common = os.path.commonpath([str(Path(p).parent) for p, _ in skipped])
+    print(f"  skipped {len(skipped)} unwritable path(s) under {common}")
+    if verbose:
+        for p, reason in skipped:
+            print(f"    {p} ({reason})")
 
 
 def _add_mcp_limit_args(p: argparse.ArgumentParser) -> None:
@@ -194,6 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_reindex = sub.add_parser("reindex", help="regenerate the AI navigation layer")
     _add_root_arg(p_reindex)
+    _add_verbose_arg(p_reindex)
     p_reindex.add_argument(
         "--no-diagrams", action="store_true", help="skip Mermaid diagram generation"
     )
@@ -212,12 +230,16 @@ def build_parser() -> argparse.ArgumentParser:
         "upgrade", aliases=["update"], help="check for and install a newer quackspace release"
     )
     _add_root_arg(p_upgrade)
+    p_upgrade.add_argument(
+        "-y", "--yes", action="store_true", help="upgrade without asking for confirmation"
+    )
 
     p_uninstall = sub.add_parser("uninstall", help="remove quack integration and the package")
     _add_root_arg(p_uninstall)
 
     p_diagram = sub.add_parser("diagram", help="regenerate Mermaid link diagrams only")
     _add_root_arg(p_diagram)
+    _add_verbose_arg(p_diagram)
 
     p_map = sub.add_parser("map", help="print the folder tree (folders + files) for a directory")
     _add_root_arg(p_map)
@@ -302,6 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
         "describe", help="record a description + tags for any file"
     )
     _add_root_arg(p_describe)
+    _add_verbose_arg(p_describe)
     p_describe.add_argument("path", help="root-relative path or bare file name")
     p_describe.add_argument("-d", "--description", required=True)
     p_describe.add_argument("-t", "--tags", default="", help="comma-separated")
@@ -319,6 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
         "init", help="create & scaffold a new space, then choose an assistant"
     )
     _add_root_arg(p_init)
+    _add_verbose_arg(p_init)
     p_init.add_argument(
         "dir", nargs="?", default=None, help="target directory (created if missing; default: current)"
     )
@@ -383,8 +407,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="also show matching folders alongside file hits (hidden by default)",
     )
     p_search.add_argument(
+        "--include-ignored", "--all", dest="include_ignored", action="store_true",
+        help="also return results from directories the indexer ignores "
+             "(.gitignore and .quackignore rules) or treats as opaque "
+             "(.git, node_modules, .venv, ...)",
+    )
+    p_search.add_argument(
         "--no-local", action="store_true",
         help="disable current-directory locality boost (search the full workspace equally)",
+    )
+    p_search.add_argument(
+        "--verbose", "-v", action="store_true",
+        help="print per-stage timings to stderr after the results",
     )
 
     p_graph = sub.add_parser("graph", help="graph queries over the link structure")
@@ -922,13 +956,18 @@ def _run_map(args) -> int:
     return 0
 
 
-def _print_pending_examples(label: str, paths: set[str], limit: int = 5) -> None:
+def _print_pending_examples(label: str, paths: set[str], limit: int = 10) -> None:
     if not paths:
         return
     for rel in sorted(paths)[:limit]:
         print(f"    {label}: {rel}")
     if len(paths) > limit:
         print(f"    … and {len(paths) - limit:,} more")
+
+
+def _print_skipped(skipped_by_rule: dict[str, int]) -> None:
+    print(f"  skipped by rule:    {sum(skipped_by_rule.values()):,}")
+    for rule, count in skipped_by_rule.items(): print(f"    {rule}: {count:,}")
 
 
 def _run_status(args) -> int:
@@ -940,16 +979,20 @@ def _run_status(args) -> int:
         return 0
     if pending.nothing_to_do:
         print("✓ up to date")
+        _print_skipped(pending.skipped_by_rule)
         return 0
     print("Space is out of date:")
     print(f"  new:                {len(pending.new):,}")
     print(f"  modified:           {len(pending.modified):,}")
     print(f"  deleted:            {len(pending.deleted):,}")
     print(f"  missing embeddings: {len(pending.missing_embeddings):,}")
+    print(f"  stale embeddings:   {len(pending.stale_embeddings):,}")
+    _print_skipped(pending.skipped_by_rule)
     _print_pending_examples("new", pending.new)
     _print_pending_examples("modified", pending.modified)
     _print_pending_examples("deleted", pending.deleted)
     _print_pending_examples("embed", pending.missing_embeddings)
+    _print_pending_examples("stale", pending.stale_embeddings)
     print("  run `quack sync` to update")
     return 0
 
@@ -981,7 +1024,9 @@ def _run_info(args) -> int:
     print(f"  files indexed:      {info['files']:,}")
     print(f"  embedded:           {info['embedded']:,}")
     print(f"  missing embeddings: {info['missing_embeddings']:,}")
+    print(f"  stale embeddings:   {info['stale_embeddings']:,}")
     print(f"  folders:            {info['folders']:,}")
+    _print_skipped(info["skipped_by_rule"])
     print(f"  total size:         {_human_size(info['total_size'])}")
     types = ", ".join(f"{t['type']} ({t['files']:,})" for t in info["top_types"])
     print(f"  top file types:     {types or '-'}")
@@ -1048,8 +1093,8 @@ def _package_command(action: str) -> list[str]:
     if _uses_uv_tool():
         return ["uv", "tool", "upgrade" if action == "upgrade" else "uninstall", "quackspace"]
     if action == "upgrade":
-        return ["python", "-m", "pip", "install", "--upgrade", "quackspace"]
-    return ["python", "-m", "pip", "uninstall", "-y", "quackspace"]
+        return [sys.executable, "-m", "pip", "install", "--upgrade", "quackspace"]
+    return [sys.executable, "-m", "pip", "uninstall", "-y", "quackspace"]
 
 
 def _safe_confirm(prompt: str, *, default: bool = False) -> bool:
@@ -1088,7 +1133,7 @@ def _run_upgrade(args) -> int:
     command = _package_command("upgrade")
     printable = " ".join(command)
     print(f"upgrade: {printable}")
-    if not _safe_confirm("Run the upgrade now?", default=False):
+    if not args.yes and not _safe_confirm("Run the upgrade now?", default=False):
         print("  skipped")
         return 0
     try:
@@ -1208,6 +1253,7 @@ def _dispatch(argv: list[str] | None) -> int:
             print("  diagrams: skipped (--no-diagrams)")
         else:
             print("  diagrams: skipped (index.diagrams: false)")
+        _print_unwritable(summary.get("skipped", []) + (d.get("skipped", []) if d else []), args.verbose)
         return 0
 
     if args.command == "status":
@@ -1231,6 +1277,7 @@ def _dispatch(argv: list[str] | None) -> int:
         with swimming("Generating diagrams") as progress:
             d = diagram(args.root, progress=progress.update)
         print(f"✓ wrote {d['folder_diagrams']} folder diagram(s)\n  global: {d['global']}")
+        _print_unwritable(d.get("skipped", []), args.verbose)
         return 0
 
     if args.command == "clean":
@@ -1313,8 +1360,9 @@ def _dispatch(argv: list[str] | None) -> int:
         print(f"✓ described {rel}")
         if not args.no_reindex:
             with swimming("Reindexing") as progress:
-                reindex(args.root, progress=progress.update)
+                summary = reindex(args.root, progress=progress.update)
             print("  reindexed")
+            _print_unwritable(summary.get("skipped", []), args.verbose)
         return 0
 
     if args.command == "where":
@@ -1347,10 +1395,16 @@ def _dispatch(argv: list[str] | None) -> int:
         if args.fts:
             from . import catalog
 
+            stage_timings: dict[str, float] = {}
+            clock = timings.Clock(stage_timings)
             with paddling("Searching full text") as progress:
-                progress.update(0, 1, "Searching full text")
+                progress.update(0, 1, clock.start("Searching full text"))
                 rows = catalog.fts_search(terms, explicit_root=args.root, limit=args.limit)
+                clock.close()
                 progress.update(1, 1, "Search complete")
+            timings.save(root_path, terms, stage_timings)
+            if args.verbose:
+                print("# stage timings:\n" + timings.format_stages(stage_timings), file=sys.stderr)
             if not rows:
                 print("No matches.")
                 return 1
@@ -1388,6 +1442,7 @@ def _dispatch(argv: list[str] | None) -> int:
                     limit=args.limit,
                     cwd_rel=cwd_rel,
                     progress=progress.update,
+                    include_ignored=args.include_ignored,
                 )
             print(f"# root: {root}  (paths below are relative to it)")
             if cwd_rel:
@@ -1397,6 +1452,7 @@ def _dispatch(argv: list[str] | None) -> int:
 
         from .search import format_folder_hits, route, search_folders
 
+        stage_timings: dict[str, float] = {}
         with paddling("Searching") as progress:
             # Fetch one extra hit so we can tell the user whether more exist
             # without paging through them; only `limit` are ever shown.
@@ -1407,6 +1463,8 @@ def _dispatch(argv: list[str] | None) -> int:
                 expand=not args.no_expand,
                 cwd_rel=cwd_rel,
                 progress=progress.update,
+                include_ignored=args.include_ignored,
+                stage_timings=stage_timings,
             )
             # Folders are noise in a file search, so they stay hidden unless the
             # caller asks for them with --with-folders.
@@ -1418,7 +1476,11 @@ def _dispatch(argv: list[str] | None) -> int:
                     limit=args.limit,
                     cwd_rel=cwd_rel,
                     progress=progress.update,
+                    include_ignored=args.include_ignored,
                 )
+        timings.save(root_path, terms, stage_timings)
+        if args.verbose:
+            print("# stage timings:\n" + timings.format_stages(stage_timings), file=sys.stderr)
         has_more = len(hits) > args.limit
         hits = hits[: args.limit]
         if cwd_rel:
@@ -1508,6 +1570,9 @@ def _dispatch(argv: list[str] | None) -> int:
             elif not args.verbose:
                 print("  Run `quack embed --verbose` for full subprocess output.", file=sys.stderr)
             return 1
+        if result.get("up_to_date"):
+            print("✓ embeddings already up to date")
+            return 0
         print(
             f"✓ embedded {result['embedded']:,} file(s) + "
             f"{result['folders']:,} folder(s) (dim {result['dim']})"
@@ -1632,6 +1697,7 @@ def _dispatch(argv: list[str] | None) -> int:
                 print(f"  diagrams: {d['folder_diagrams']:,} folder(s) + {d['global']}")
             elif not diagrams_enabled:
                 print("  diagrams: skipped (index.diagrams: false)")
+            _print_unwritable(summary.get("skipped", []) + (d.get("skipped", []) if d else []), args.verbose)
         print("\nChoose an assistant to auto-write descriptions (optional):\n")
         run_setup(str(root))
         if not config_existed:
