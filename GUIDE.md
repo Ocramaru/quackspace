@@ -6,9 +6,9 @@ you need, in this order, never scan the whole tree.**
 
 ## Source of truth
 
-Every file is indexed whether or not anyone described it; descriptions and tags
-are optional. When they exist, the authored metadata for every folder's **direct
-children** lives in its **editable** `.index.yaml`: a `files:` section
+Every file is indexed by name, path, content and links. The authored metadata
+for every folder's **direct children** lives in its **editable**
+`.index.yaml`: a `files:` section
 (`description` + `tags`; `links` derived from `[[wikilinks]]`) and a
 `directories:` section describing its immediate subfolders. A folder is
 described by its *parent's* index, the same way a file is. `quack reindex`
@@ -21,9 +21,9 @@ authored `.index.yaml` → Markdown frontmatter → recognition default → blan
 Recognition defaults are non-sticky (blank `described_at`), so they re-derive
 each reindex and are freely overridden by `describe`/`generate`.
 
-`quack reindex` MERGES, so your descriptions/tags are preserved, and refreshes
-the derived fields and the artifacts below (it is incremental: it skips work
-when nothing changed). Never hand-edit the generated ones:
+`quack reindex` merges: authored descriptions/tags carry across, and it
+refreshes the derived fields and the artifacts below (it is incremental: it
+skips work when nothing changed). Never hand-edit the generated ones:
 
 | Artifact | Scope | Use it to… |
 |---|---|---|
@@ -32,9 +32,8 @@ when nothing changed). Never hand-edit the generated ones:
 | `.quack/quack.duckdb` | the catalog (files, folders, tags, links, FTS, embeddings) | **search** metadata and pull only the related slice |
 | `.quack/diagram.md` + `<folder>/_diagrams.md` | Mermaid | **visualise** the link graph |
 
-Nothing has to be edited by hand. If you want to add a description or tags, edit
-a folder's `.index.yaml` (only `description` and `tags`) or use `quack describe`;
-everything else is generated. The managed `.gitignore` block ignores
+To add a description or tags, edit a folder's `.index.yaml` (only `description`
+and `tags`) or use `quack describe`; everything else is generated. The managed `.gitignore` block ignores
 `.index.yaml`, so authored descriptions are not committed unless `gitignore:
 false` is set in `.quack/config.yaml`.
 
@@ -90,7 +89,7 @@ entire graph to find a few neighbours. Read cost scales with *relevance*.
   files of one bulk-data type (`.npy`, `.png`, tensors…), is recorded and tagged
   `dataset` but its files aren't indexed — so a 200k-file data dump can't drown
   the catalog. Tune or disable (set `0`) both in `.quack/config.yaml`.
-- Optionally author metadata by editing a folder's `.index.yaml`, or let the
+- Author metadata by editing a folder's `.index.yaml`, or let the
   assistant classify it: `quack generate` writes a description + tags for every
   file missing one (`--stale` also refreshes ones whose file changed since).
 - Already know the repo? Record it directly with `quack describe PATH -d "…"
@@ -105,5 +104,5 @@ entire graph to find a few neighbours. Read cost scales with *relevance*.
   up to 10 paths per group, and how many paths each ignore rule skipped at the
   last reindex. `quack sync` applies the fixes.
 - `quack doctor` reports broken wikilinks (the only hard fault), plus missing or
-  stale descriptions (informational, since descriptions are optional), and warns when a stage of the last `quack search` took
+  stale descriptions (informational), and warns when a stage of the last `quack search` took
   over 2 s. `quack search --verbose` prints every stage's time.
