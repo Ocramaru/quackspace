@@ -89,6 +89,9 @@ entire graph to find a few neighbours. Read cost scales with *relevance*.
   files of one bulk-data type (`.npy`, `.png`, tensors…), is recorded and tagged
   `dataset` but its files aren't indexed — so a 200k-file data dump can't drown
   the catalog. Tune or disable (set `0`) both in `.quack/config.yaml`.
+- Data files (csv, tsv, jsonl, ndjson, parquet, arrow, feather) are recognized
+  by name, with a default description and tags, and never read; database files
+  are ignored.
 - Author metadata by editing a folder's `.index.yaml`, or let the
   assistant classify it: `quack generate` writes a description + tags for every
   file missing one (`--stale` also refreshes ones whose file changed since).

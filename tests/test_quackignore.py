@@ -160,6 +160,9 @@ def test_quackignore_template_names_exactly_the_defaults(label, end, defaults):
 @pytest.mark.parametrize("name", [
     "model.pt", "model.safetensors", "events.tfevents.123", "cache.duckdb",
     ".env", ".env.local", "font.bcmap",
+    "a.ddb", "a.sqlite", "a.sqlite3", "a.db",
+    "a.duckdb.wal", "a.duckdb-wal", "a.db-wal", "a.db-shm",
+    "a.sqlite-wal", "a.sqlite3-shm", "a.ddb.wal",
 ])
 def test_common_generated_file_is_ignored_by_default(tmp_path, name):
     (tmp_path / name).write_text("generated")
@@ -168,6 +171,40 @@ def test_common_generated_file_is_ignored_by_default(tmp_path, name):
     entries, _ = walk(tmp_path)
 
     assert [entry.rel for entry in entries] == ["kept.txt"]
+
+
+def test_database_file_cannot_be_negated(tmp_path):
+    (tmp_path / ".quackignore").write_text("!*.db\n")
+    (tmp_path / "app.db").write_text("x")
+    (tmp_path / "kept.txt").write_text("authored")
+
+    entries, _ = walk(tmp_path)
+
+    assert "app.db" not in {entry.rel for entry in entries}
+
+
+def test_database_file_is_skipped_not_indexed_and_reported(tmp_path, capsys):
+    import json
+
+    from quack import catalog
+    from quack.cli import main
+
+    root = scaffold_root(str(tmp_path / "space"))
+    (root / "note.md").write_text("alpha\n")
+    (root / "cache.duckdb").write_bytes(b"\x00duck")
+    reindex(str(root))
+
+    _, rows = catalog.query("SELECT rel FROM files ORDER BY rel", explicit_root=str(root))
+    assert "cache.duckdb" not in [r[0] for r in rows]
+    assert pending_work(str(root)).skipped_by_rule == {"*.duckdb": 1}
+
+    assert main(["info", "--root", str(root), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["skipped_by_rule"] == {"*.duckdb": 1}
+
+    assert main(["status", "--root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "skipped by rule:" in out
+    assert "*.duckdb: 1" in out
 
 
 def test_root_gitignore_rules_are_honored(tmp_path):

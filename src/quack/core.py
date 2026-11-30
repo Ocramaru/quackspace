@@ -34,8 +34,19 @@ DEFAULT_IGNORED_DIRS = {
     ".ipynb_checkpoints",
 }
 DEFAULT_IGNORED_FILES = {
-    "*.pt", "*.safetensors", "*.tfevents.*", "*.duckdb", ".env*", "*.bcmap",
+    "*.pt", "*.safetensors", "*.tfevents.*", ".env*", "*.bcmap",
+    # Database files and their write-ahead/shared-memory sidecars.
+    "*.duckdb", "*.ddb", "*.sqlite", "*.sqlite3", "*.db",
+    "*.duckdb.wal", "*.duckdb-wal", "*.duckdb-shm",
+    "*.ddb.wal", "*.ddb-wal", "*.ddb-shm",
+    "*.sqlite-wal", "*.sqlite-shm", "*.sqlite3-wal", "*.sqlite3-shm",
+    "*.db-wal", "*.db-shm",
 }
+
+# Data files are recognized by name and never opened: no body, no schema probe.
+DATA_FILE_EXTENSIONS = frozenset({
+    "csv", "tsv", "jsonl", "ndjson", "parquet", "parq", "arrow", "feather", "ipc",
+})
 
 # Opaque dirs: acknowledged in the meta layer (so an agent knows the folder
 # exists) but never descended into — their files are not indexed. Two kinds
@@ -449,7 +460,10 @@ def parse_frontmatter(text: str) -> "frontmatter.Post":
 
 def load_entry(path: Path, root: Path, body_max_bytes: int = TEXT_BODY_MAX_BYTES) -> Entry:
     """Load one file. Markdown is parsed for frontmatter; any other file is read
-    as text. Non-UTF-8 and binary files degrade gracefully."""
+    as text. Non-UTF-8 and binary files degrade gracefully. Data files
+    (:data:`DATA_FILE_EXTENSIONS`) are never opened."""
+    if path.suffix.lower().lstrip(".") in DATA_FILE_EXTENSIONS:
+        return Entry(path=path, root=root, body="")
     body, is_binary = _read_text(path, body_max_bytes)
     if not is_binary and path.suffix.lower() == ".md":
         post = parse_frontmatter(body)
